@@ -1,5 +1,12 @@
 Mirror your iPhone or iPad to Windows over USB or AirPlay. The app opens a dedicated preview window for Discord or OBS and lets you play device audio on your PC.
 
+## USB and AirPlay fixes
+
+- Detects when Windows requires a restart or blocks the USB driver, and can load the bundled USB library when the system copy is unavailable.
+- Recovers a single USB device whose serial descriptor is temporarily unavailable, with a check against the device Windows reports.
+- Waits for the first-time Trust reply and can repair a stale pairing when you retry.
+- Limits queued AirPlay frames and resumes from a recent keyframe when the PC falls behind.
+
 ## Download
 
 | Asset | Purpose |
@@ -10,7 +17,7 @@ Mirror your iPhone or iPad to Windows over USB or AirPlay. The app opens a dedic
 
 ## Connect
 
-- **USB.** Use a data cable and unlock the device. Select **Get driver** in iPhone Mirror if prompted, approve it on Windows, then select **Connect**.
+- **USB.** Use a data cable and unlock the device. Select **Get driver** in iPhone Mirror if prompted, approve it on Windows, and restart if the app asks you to. Then select **Connect**.
 - **Wi-Fi.** Put both devices on the same network. Select **WIFI → Connect** in the app, then choose its AirPlay name under **Screen Mirroring** on the device.
 
 Tested installation, reinstallation, both shortcuts, and removal on Windows. USB and AirPlay preview were verified on an iPhone 13. The Windows installer is unsigned.

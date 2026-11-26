@@ -140,12 +140,13 @@ fn configs(dev: &Device) -> (Option<u8>, Option<u8>) {
     (mux, qt)
 }
 
-pub fn usb_attached(serial: &str) -> bool {
-    libusb0::find(serial).is_ok_and(|device| device.is_some_and(|device| device.open().is_ok()))
+pub fn usb_attached(serial: &str, product_id: u16) -> Result<bool, String> {
+    let Some(device) = libusb0::find(serial, product_id)? else { return Ok(false) };
+    device.open().map(|_| true)
 }
 
-pub fn probe_name(serial: &str) -> Option<String> {
-    let dev = libusb0::find(serial).ok()??;
+pub fn probe_name(serial: &str, product_id: u16) -> Option<String> {
+    let dev = libusb0::find(serial, product_id).ok()??;
     let (normal, capture) = configs(&dev);
     if capture.is_some() { return None; }
     let normal = normal?;
@@ -155,8 +156,10 @@ pub fn probe_name(serial: &str) -> Option<String> {
 
 fn normal_handle(dev: &Device, config: u8) -> Result<Arc<Open>, String> {
     let handle = Arc::new(dev.open()?);
-    if handle.active_configuration().is_some_and(|active| active != 0 && active != config) {
-        return Err("Another app is using this iPhone.".into());
+    match handle.active_configuration() {
+        Some(active) if active == config => return Ok(handle),
+        Some(active) if active != 0 => return Err("Another app is using this iPhone.".into()),
+        _ => {}
     }
     handle.set_configuration(config).map_err(|error| format!("Could not select the iPhone USB configuration ({error})."))?;
     Ok(handle)
@@ -195,6 +198,7 @@ struct Capture {
 
 pub struct Session {
     serial: String,
+    product_id: u16,
     sink: Arc<dyn Sink>,
     display: (u32, u32),
     stop: Arc<AtomicBool>,
@@ -223,6 +227,7 @@ pub struct Control {
 impl Session {
     pub fn new(
         serial: &str,
+        product_id: u16,
         sink: Arc<dyn Sink>,
         display: (u32, u32),
         audio_to_pc: bool,
@@ -234,6 +239,7 @@ impl Session {
         };
         let s = Self {
             serial: serial.replace('-', "").to_uppercase(),
+            product_id,
             sink,
             display,
             stop: control.stop.clone(),
@@ -267,7 +273,11 @@ impl Session {
     }
 
     pub fn pair(self) -> Result<(), String> {
-        let dev = self.find()?.ok_or("The device is not connected.")?;
+        let mut dev = self.find()?.ok_or("The device is not connected.")?;
+        if configs(&dev).1.is_some() {
+            self.capture_request(&dev, false);
+            dev = self.wait_reconnect(false, Duration::from_secs(6))?;
+        }
         self.pair_in_normal(&dev)
     }
 
@@ -275,13 +285,14 @@ impl Session {
         self.sink.state("pairing", "Waiting for the iPhone trust prompt");
         let config = configs(dev).0.ok_or("Could not open the iPhone USB pairing interface. Reconnect the cable.")?;
         let handle = normal_handle(dev, config)?;
-        lockdown(&handle, dev, config, &self.serial, Purpose::Pair(&self.stop), Duration::from_secs(3))?;
+        let purpose = Purpose::Pair { stop: &self.stop, repair: self.retry_trust };
+        lockdown(&handle, dev, config, &self.serial, purpose, Duration::from_secs(5))?;
         if self.stop.load(Relaxed) { return Err("Stopped.".into()); }
         Ok(())
     }
 
     fn find(&self) -> Result<Option<Device>, String> {
-        libusb0::find(&self.serial)
+        libusb0::find(&self.serial, self.product_id)
     }
 
     fn capture_request(&self, dev: &Device, enable: bool) {
@@ -453,7 +464,7 @@ impl Session {
         }
         let purpose = if pair {
             self.sink.state("pairing", "Waiting for the iPhone trust prompt");
-            Purpose::Pair(&self.stop)
+            Purpose::Pair { stop: &self.stop, repair: self.retry_trust }
         } else {
             self.sink.state("activating", "Checking that this PC is trusted");
             Purpose::Verify

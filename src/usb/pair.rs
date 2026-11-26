@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use idevice::{lockdown::LockdownClient, pairing_file::PairingFile, IdeviceError};
 use plist::{Dictionary, Value};
-use rsa::{pkcs1::DecodeRsaPublicKey, pkcs1v15::SigningKey, pkcs8::EncodePrivateKey, RsaPrivateKey, RsaPublicKey};
+use rsa::{pkcs1::DecodeRsaPublicKey, pkcs1v15::SigningKey, pkcs8::{DecodePublicKey, EncodePrivateKey}, RsaPrivateKey, RsaPublicKey};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use windows::core::PCWSTR;
@@ -79,7 +79,10 @@ fn guid() -> windows::core::Result<String> {
 }
 
 fn new_request(device_key: &[u8]) -> Result<(Dictionary, Vec<u8>), Box<dyn std::error::Error>> {
-    let device_key = RsaPublicKey::from_pkcs1_pem(std::str::from_utf8(device_key)?)?;
+    let device_key = match std::str::from_utf8(device_key) {
+        Ok(pem) => RsaPublicKey::from_pkcs1_pem(pem).or_else(|_| RsaPublicKey::from_public_key_pem(pem))?,
+        Err(_) => RsaPublicKey::from_public_key_der(device_key)?,
+    };
     let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
     let host_key = RsaPublicKey::from(&key);
     let private = key.to_pkcs8_pem(LineEnding::LF)?.as_bytes().to_vec();
@@ -136,6 +139,32 @@ async fn request_pair(
     plist::from_bytes(&reply).map_err(|error| error.to_string())
 }
 
+async fn wait_for_pair_reply(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
+    bytes: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<Dictionary, String> {
+    let cancelled = async {
+        while !stop.load(Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    tokio::select! {
+        reply = tokio::time::timeout(remaining, request_pair(stream, bytes)) => {
+            reply.map_err(|_| TRUST_REQUIRED.to_string())?
+        }
+        () = cancelled => Err("Stopped.".into()),
+    }
+}
+
+fn pair_succeeded(reply: &Dictionary) -> bool {
+    reply.get("Request").and_then(Value::as_string) == Some("Pair")
+        || reply.get("Result").and_then(Value::as_string) == Some("Success")
+        || reply.get("EscrowBag").and_then(Value::as_data).is_some_and(|data| !data.is_empty())
+}
+
 pub async fn authorize(mut client: LockdownClient, serial: &str, stop: &AtomicBool) -> Result<(), String> {
     let deadline = Instant::now() + WAIT_FOR_TRUST;
     let check_wait = async || {
@@ -156,18 +185,23 @@ pub async fn authorize(mut client: LockdownClient, serial: &str, stop: &AtomicBo
     };
     let (mut record, private) = new_request(&device_key)
         .map_err(|error| format!("Could not create pairing certificates: {error}"))?;
+    record.insert("DevicePublicKey".into(), Value::Data(device_key));
     let mut bytes = Vec::new();
     pair_request(&record).to_writer_xml(&mut bytes).map_err(|error| error.to_string())?;
     let mut stream = client.idevice.get_socket().ok_or("Pairing connection closed.")?;
     loop {
         if stop.load(Relaxed) { return Err("Stopped.".into()); }
-        let reply = tokio::time::timeout(REQUEST_TIMEOUT, request_pair(&mut *stream, &bytes))
-            .await.map_err(|_| TRUST_REQUIRED.to_string())??;
+        let reply = wait_for_pair_reply(&mut *stream, &bytes, deadline, stop).await?;
         match reply.get("Error").and_then(Value::as_string) {
             Some("PairingDialogResponsePending" | "PasswordProtected" | "DeviceLocked") => check_wait().await?,
             Some("UserDeniedPairing") => return Err(TRUST_DENIED.into()),
             Some(error) => return Err(format!("iPhone pairing failed: {error}")),
-            None if reply.get("Request").and_then(Value::as_string) == Some("Pair") => break,
+            None if pair_succeeded(&reply) => {
+                if let Some(bag) = reply.get("EscrowBag").and_then(Value::as_data) {
+                    record.insert("EscrowBag".into(), Value::Data(bag.to_vec()));
+                }
+                break;
+            }
             None => return Err("Unexpected iPhone pairing reply.".into()),
         }
     }
@@ -180,7 +214,44 @@ pub async fn authorize(mut client: LockdownClient, serial: &str, stop: &AtomicBo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsa::pkcs1::EncodeRsaPublicKey;
+    use rsa::{pkcs1::EncodeRsaPublicKey, pkcs8::EncodePublicKey};
+
+    #[test]
+    fn pairing_accepts_public_keys_in_pkcs1_and_spki_format() {
+        let device = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let spki = RsaPublicKey::from(device).to_public_key_pem(LineEnding::LF).unwrap();
+        assert!(new_request(spki.as_bytes()).is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pairing_can_wait_for_a_delayed_trust_reply_and_cancel() {
+        let (mut host, mut phone) = tokio::io::duplex(1024);
+        let responder = tokio::spawn(async move {
+            let len = phone.read_u32().await.unwrap();
+            let mut request = vec![0; len as usize];
+            phone.read_exact(&mut request).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let reply = Dictionary::from_iter([("EscrowBag", Value::Data(vec![1]))]);
+            let mut bytes = Vec::new();
+            Value::Dictionary(reply).to_writer_binary(&mut bytes).unwrap();
+            phone.write_u32(bytes.len() as u32).await.unwrap();
+            phone.write_all(&bytes).await.unwrap();
+        });
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reply = wait_for_pair_reply(&mut host, b"Pair", deadline, &stop).await.unwrap();
+        assert!(pair_succeeded(&reply));
+        responder.await.unwrap();
+
+        let (mut host, _phone) = tokio::io::duplex(1024);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            stop.store(true, Relaxed);
+        };
+        let (result, ()) = tokio::join!(wait_for_pair_reply(&mut host, b"Pair", deadline, &stop), cancel);
+        assert_eq!(result.unwrap_err(), "Stopped.");
+    }
 
     #[test]
     fn a_cached_pairing_can_wait_for_unlock() {

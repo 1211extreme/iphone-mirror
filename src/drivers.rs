@@ -89,10 +89,10 @@ fn devnode(instance: &str) -> Option<u32> {
     Some(dev)
 }
 
-fn started(dev: u32) -> bool {
+fn device_status(dev: u32) -> (bool, CM_PROB) {
     let (mut status, mut problem) = (CM_DEVNODE_STATUS_FLAGS::default(), CM_PROB::default());
-    (unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev, 0) }) == CR_SUCCESS
-        && problem.0 == 0 && status.0 & DN_STARTED.0 != 0
+    let queried = (unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, dev, 0) }) == CR_SUCCESS;
+    (queried && problem.0 == 0 && status.0 & DN_STARTED.0 != 0, problem)
 }
 
 fn hex_pid(s: &str) -> bool {
@@ -142,9 +142,10 @@ fn has_filter(key: &Key) -> bool {
 }
 
 const SCRIPT: &[u8] = include_bytes!("../driver/usb_filter.ps1");
+const USB_DLL: &[u8] = include_bytes!("../driver/libusb-win32/amd64/libusb0.dll");
 const DRIVER_FILES: &[(&str, &[u8])] = &[
     ("amd64/libusb0.sys", include_bytes!("../driver/libusb-win32/amd64/libusb0.sys")),
-    ("amd64/libusb0.dll", include_bytes!("../driver/libusb-win32/amd64/libusb0.dll")),
+    ("amd64/libusb0.dll", USB_DLL),
     ("x86/libusb0_x86.dll", include_bytes!("../driver/libusb-win32/x86/libusb0_x86.dll")),
 ];
 
@@ -161,6 +162,16 @@ fn unpack_kit(install: bool) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn bundled_libusb_dll() -> std::io::Result<PathBuf> {
+    let folder = crate::data_dir().join("driver-kit").join("amd64");
+    let path = folder.join("libusb0.dll");
+    if !std::fs::read(&path).is_ok_and(|previous| previous == USB_DLL) {
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(&path, USB_DLL)?;
+    }
+    Ok(path)
+}
+
 fn ps_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -172,9 +183,11 @@ fn sha256(bytes: &[u8]) -> String {
 pub struct DeviceState {
     pub instance: String,
     pub serial: String,
+    pub product_id: u16,
     pub family: &'static str,
     pub has_driver: bool,
     pub started: bool,
+    pub problem: CM_PROB,
     pub unsafe_filter: bool,
 }
 
@@ -199,12 +212,16 @@ pub fn device_states() -> Vec<DeviceState> {
             ["FriendlyName", "DeviceDesc"].iter().any(|field| key.string(field).to_ascii_lowercase().contains("ipad"))) {
             "iPad"
         } else { "iPhone" };
+        let (started, problem) = device_status(node);
+        let Ok(product_id) = u16::from_str_radix(&pid, 16) else { continue };
         parents.push((node, DeviceState {
             serial: serial.to_owned(),
+            product_id,
             instance,
             family,
             has_driver: key.string("Service").eq_ignore_ascii_case("libusb0"),
-            started: started(node),
+            started,
+            problem,
             unsafe_filter: has_filter(&key),
         }));
     }

@@ -28,7 +28,7 @@ Requires **Windows 10 version 1809 or later, or Windows 11**, on x64. If your ed
 ### USB
 
 1. Plug your iPhone or iPad in with a data cable and unlock it.
-2. If **Get driver** appears, select it and approve the Windows prompt. Tap **Trust** on the device if prompted.
+2. If **Get driver** appears, select it and approve the Windows prompt. Restart Windows if the app asks you to. Tap **Trust** on the device if prompted.
 3. Select **Connect** in iPhone Mirror.
 
 ### Wi-Fi

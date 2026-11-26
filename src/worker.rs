@@ -1,5 +1,8 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_PROB_DRIVER_BLOCKED, CM_PROB_NEED_RESTART, CM_PROB_UNSIGNED_DRIVER,
+};
 
 use crate::{capture, drivers};
 use crate::drivers::DeviceState;
@@ -75,8 +78,8 @@ mod tests {
     #[test]
     fn switches_driver_action_with_the_windows_binding() {
         let mut devices = [DeviceState {
-            instance: "iphone".into(), serial: "A1".into(), family: "iPhone",
-            has_driver: false, started: true, unsafe_filter: false,
+            instance: "iphone".into(), serial: "A1".into(), product_id: 0x12A8, family: "iPhone",
+            has_driver: false, started: true, problem: Default::default(), unsafe_filter: false,
         }];
         assert_eq!(driver_target(&devices), Some((DriverAction::Install, "iphone")));
         devices[0].has_driver = true;
@@ -95,8 +98,8 @@ mod tests {
     #[test]
     fn usb_connect_requires_exactly_one_attached_device() {
         let device = |serial: &str, has_driver| DeviceState {
-            instance: serial.into(), serial: serial.into(), family: "iPhone",
-            has_driver, started: true, unsafe_filter: false,
+            instance: serial.into(), serial: serial.into(), product_id: 0x12A8, family: "iPhone",
+            has_driver, started: true, problem: Default::default(), unsafe_filter: false,
         };
         assert!(ready_device(&[device("A1", true)]).is_some());
         assert!(ready_device(&[device("A1", true), device("B2", false)]).is_none());
@@ -107,8 +110,9 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
     let mut devices = Vec::new();
     let mut next_scan = Instant::now();
     let mut driver_status = None;
-    let mut install_pending: Option<String> = None;
+    let mut install_pending: Option<(String, bool)> = None;
     let mut usb_attached = false;
+    let mut usb_error = None;
     let mut completed: Option<(Instant, Text)> = None;
     let mut named_device: Option<(String, Option<String>)> = None;
     let mut last_state: Option<State> = None;
@@ -125,20 +129,24 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
                 error = None;
             }
             devices = fresh;
-            if !devices.is_empty() && install_pending.as_ref().is_some_and(|pending| {
+            if !devices.is_empty() && install_pending.as_ref().is_some_and(|(pending, _)| {
                 devices.iter().all(|device| &device.serial != pending)
             }) {
                 install_pending = None;
             }
-            let serial = ready_device(&devices).map(|device| device.serial.as_str());
-            usb_attached = serial.is_some_and(session::usb_attached);
+            let candidate = ready_device(&devices);
+            let probe = candidate.map_or(Ok(false), |device| session::usb_attached(&device.serial, device.product_id));
+            usb_attached = matches!(&probe, Ok(true));
+            usb_error = probe.err();
             let awaiting_usb = !usb_attached && (devices.len() <= 1 || install_pending.is_some());
             next_scan = now + if awaiting_usb { Duration::from_millis(650) } else { Duration::from_secs(2) };
-            if let Some(serial) = serial.filter(|serial| usb_attached && install_pending.as_deref() == Some(*serial)) {
+            if let Some(device) = candidate.filter(|device| usb_attached
+                && install_pending.as_ref().is_some_and(|(serial, _)| serial == &device.serial))
+            {
                 install_pending = None;
                 driver_status = None;
                 completed = None;
-                capture::start(serial, true);
+                capture::start(&device.serial, device.product_id, true);
                 continue;
             }
             if usb_attached && error.as_deref().is_some_and(locale::usb_transport_lost) {
@@ -146,11 +154,11 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
                 phase = "idle";
                 error = None;
             }
-            let serial = serial.filter(|_| usb_attached);
-            if serial != named_device.as_ref().map(|(serial, _)| serial.as_str()) {
-                named_device = serial.map(|serial| {
-                    let name = saved_name(serial).or_else(|| session::probe_name(serial));
-                    (serial.to_string(), name)
+            let candidate = candidate.filter(|_| usb_attached);
+            if candidate.map(|device| device.serial.as_str()) != named_device.as_ref().map(|(serial, _)| serial.as_str()) {
+                named_device = candidate.map(|device| {
+                    let name = saved_name(&device.serial).or_else(|| session::probe_name(&device.serial, device.product_id));
+                    (device.serial.clone(), name)
                 });
             } else if let Some((serial, name @ None)) = named_device.as_mut() {
                 *name = saved_name(serial);
@@ -164,6 +172,12 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
         };
         let recent = completed.filter(|(at, _)| at.elapsed() < Duration::from_secs(3));
         let driver = driver_target(&devices).map(|(action, _)| action);
+        let driver_notice = match devices.as_slice() {
+            [device] if matches!(device.problem, CM_PROB_DRIVER_BLOCKED | CM_PROB_UNSIGNED_DRIVER) => Some(locale::DRIVER_BLOCKED),
+            [device] if device.problem == CM_PROB_NEED_RESTART => Some(locale::DRIVER_RESTART),
+            _ if install_pending.as_ref().is_some_and(|(_, reboot)| *reboot) => Some(locale::DRIVER_RESTART),
+            _ => None,
+        };
         let state = if wifi {
             State {
                 wifi: true,
@@ -194,7 +208,7 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
             driver_progress: recent.map(|_| 100),
             device_name: if let [device] = devices.as_slice() { device_name(device) } else { "iPhone".into() },
             device_present: !devices.is_empty(),
-            note: if !running && devices.len() <= 1 && install_pending.is_some() {
+            note: if !running && devices.len() <= 1 && install_pending.is_some() && driver_notice.is_none() {
                 Text(
                     "If the cable is already plugged in, unplug it and plug it back in.",
                     "Nếu đã cắm cáp mà app chưa nhận iPhone, hãy rút cáp ra rồi cắm lại.",
@@ -204,14 +218,15 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
             else if phase == "recovering-usb" { Text("Reconnecting over USB…", "Đang kết nối lại USB…") }
             else if running { locale::CONNECTING }
             else if devices.len() > 1 { Text("Unplug the other devices to connect.", "Rút bớt thiết bị để kết nối.") }
+            else if let Some(status) = driver_notice.or(driver_status) { status }
+            else if let Some(error) = usb_error.as_deref() { locale::usb_capture_error(error, false) }
             else if install_pending.is_some() {
                 Text("Driver installed. Plug in your iPhone to connect.", "Đã tải xong driver. Hãy cắm cáp vào iPhone để kết nối.")
             }
-            else if let Some(status) = driver_status { status }
             else if let Some((_, status)) = recent { status }
             else if let Some(error) = error.as_deref() { locale::usb_capture_error(error, selected.is_some()) }
             else if selected.is_some() { locale::DEVICE_READY }
-            else if ready_device(&devices).is_some() { locale::WAITING_FOR_TRUST }
+            else if ready_device(&devices).is_some() { locale::DRIVER_NOT_ATTACHED }
             else if driver == Some(DriverAction::Remove) { Text("Reconnect the cable. If needed, reinstall the driver.", "Rút cắm lại cáp. Nếu cần, hãy cài lại driver.") }
             else if driver == Some(DriverAction::Install) { Text("Install the driver first.", "Hãy tải driver trước.") }
             else { Text("Plug in your iPhone with a data cable.", "Cắm iPhone bằng cáp dữ liệu.") },
@@ -221,7 +236,7 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
             last_state = Some(state.clone());
         }
         let command = if running {
-            commands.recv_timeout(Duration::from_millis(300))
+            commands.recv_timeout(Duration::from_millis(if live { 300 } else { 75 }))
         } else if wifi {
             commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
@@ -253,7 +268,7 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
                 completed = None;
                 if let (Some(previous), Some(device)) = (selected, ready_device(&current)) {
                     if previous.instance == device.instance {
-                        capture::start(&device.serial, false);
+                        capture::start(&device.serial, device.product_id, false);
                     }
                 }
                 devices = current;
@@ -285,11 +300,10 @@ pub fn run(commands: Receiver<Command>, mut publish: impl FnMut(State) -> bool, 
                             };
                             completed = Some((Instant::now(), message));
                             let reboot = result["reboot"] == true;
-                            driver_status = (action == DriverAction::Remove && reboot)
-                                .then_some(Text("Restart Windows to finish.", "Khởi động lại Windows để hoàn tất."));
+                            driver_status = reboot.then_some(locale::DRIVER_RESTART);
                             if action == DriverAction::Install {
                                 if let [device] = current.as_slice() {
-                                    install_pending = Some(device.serial.clone());
+                                    install_pending = Some((device.serial.clone(), reboot));
                                 }
                             }
                             publish(State {

@@ -453,9 +453,9 @@ pub fn run(
         if let Err(e) = session(&gpu, &ring, &stats, &stop, info, &mut *stream) {
             log::warn!("decoder: {e}");
             stats.errors.fetch_add(1, Relaxed);
-        }
-        if !stop.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(300));
+            if !stop.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(300));
+            }
         }
     }
 }
@@ -494,7 +494,7 @@ fn session(
                 mft.set_visible(&ps, info.display);
                 got_key = false;
             }
-            Record::Frame { key, data } => {
+            Record::Frame { key, data, .. } => {
                 if key {
                     got_key = true;
                 }

@@ -1,5 +1,5 @@
 use std::ffi::{c_char, c_int, c_uint, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
@@ -128,7 +128,7 @@ static API: OnceLock<Api> = OnceLock::new();
 static API_LOAD: Mutex<()> = Mutex::new(());
 static SCAN: Mutex<()> = Mutex::new(());
 
-pub fn dll_path() -> PathBuf {
+fn dll_path() -> PathBuf {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     PathBuf::from(root).join("System32").join("libusb0.dll")
 }
@@ -144,15 +144,20 @@ fn api() -> Result<&'static Api, String> {
 }
 
 fn load_api() -> Result<Api, String> {
-    unsafe {
-        let path = dll_path();
-        if !path.exists() {
-            return Err(
-                "libusb0.dll is missing. Remove the driver and install it again.".into(),
-            );
+    match load_from(&dll_path()) {
+        Ok(api) => Ok(api),
+        Err(system_error) => {
+            let path = crate::drivers::bundled_libusb_dll()
+                .map_err(|error| format!("Could not prepare bundled libusb0.dll: {error}"))?;
+            load_from(&path).map_err(|error| format!("{system_error}; bundled copy: {error}"))
         }
+    }
+}
+
+fn load_from(path: &Path) -> Result<Api, String> {
+    unsafe {
         let lib =
-            Library::new(&path).map_err(|e| format!("libusb0.dll could not be loaded: {e}"))?;
+            Library::new(path).map_err(|e| format!("libusb0.dll could not be loaded: {e}"))?;
         macro_rules! f {
             ($n:literal) => {
                 *lib.get($n).map_err(|e| format!("libusb0.dll: {e}"))?
@@ -213,6 +218,7 @@ pub struct Config {
 
 pub struct Device {
     ptr: *const UsbDevice,
+    product_id: u16,
     pub configs: Vec<Config>,
 }
 
@@ -259,7 +265,7 @@ unsafe fn configs(dev: &UsbDevice) -> Vec<Config> {
         .collect()
 }
 
-pub fn apple_devices() -> Result<Vec<(String, Device)>, String> {
+fn apple_devices() -> Result<Vec<(String, Device)>, String> {
     let api = api()?;
     let _scan = SCAN.lock().unwrap();
     let mut out = Vec::new();
@@ -278,6 +284,7 @@ pub fn apple_devices() -> Result<Vec<(String, Device)>, String> {
                         serial,
                         Device {
                             ptr: dev,
+                            product_id: desc.id_product,
                             configs: configs(d),
                         },
                     ));
@@ -291,6 +298,7 @@ pub fn apple_devices() -> Result<Vec<(String, Device)>, String> {
 }
 
 unsafe fn serial_of(api: &Api, dev: *const UsbDevice, index: u8) -> String {
+    if index == 0 { return String::new(); }
     let h = (api.open)(dev);
     if h.is_null() {
         return String::new();
@@ -302,18 +310,34 @@ unsafe fn serial_of(api: &Api, dev: *const UsbDevice, index: u8) -> String {
         return String::new();
     }
     let bytes: Vec<u8> = buf[..n as usize].iter().map(|&c| c as u8).collect();
-    String::from_utf8_lossy(&bytes)
-        .trim_matches(['\0', ' ', '\t'])
-        .replace('-', "")
-        .to_uppercase()
+    normalize_serial(&String::from_utf8_lossy(&bytes))
 }
 
-pub fn find(serial: &str) -> Result<Option<Device>, String> {
-    let want = serial.replace('-', "").to_uppercase();
-    Ok(apple_devices()?
-        .into_iter()
-        .find(|(s, _)| *s == want)
-        .map(|(_, d)| d))
+fn normalize_serial(serial: &str) -> String {
+    serial.trim_matches(['\0', ' ', '\t']).replace('-', "").to_ascii_uppercase()
+}
+
+fn serialless_match(devices: &[(String, Device)], product_id: u16) -> Option<usize> {
+    let mut matching = devices.iter().enumerate().filter(|(_, (_, dev))| dev.product_id == product_id);
+    let (index, (serial, _)) = matching.next()?;
+    (serial.is_empty() && matching.next().is_none()).then_some(index)
+}
+
+pub fn find(serial: &str, product_id: u16) -> Result<Option<Device>, String> {
+    let want = normalize_serial(serial);
+    let mut devices = apple_devices()?;
+    if let Some(index) = devices.iter().position(|(actual, _)| !actual.is_empty() && *actual == want) {
+        return Ok(Some(devices.swap_remove(index).1));
+    }
+    let Some(index) = serialless_match(&devices, product_id) else { return Ok(None) };
+    let present = crate::drivers::device_states();
+    let [device] = present.as_slice() else { return Ok(None) };
+    if device.product_id != product_id || normalize_serial(&device.serial) != want
+        || !device.has_driver || !device.started || device.unsafe_filter
+    {
+        return Ok(None);
+    }
+    Ok(Some(devices.swap_remove(index).1))
 }
 
 pub struct Open {
@@ -455,6 +479,16 @@ impl Drop for Open {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serialless_fallback_only_considers_a_single_matching_product() {
+        let candidate = |serial: &str, product_id| (serial.into(), Device {
+            ptr: std::ptr::null(), product_id, configs: Vec::new(),
+        });
+        assert_eq!(serialless_match(&[candidate("", 0x12A8), candidate("OTHER", 0x12AB)], 0x12A8), Some(0));
+        assert_eq!(serialless_match(&[candidate("", 0x12A8), candidate("OTHER", 0x12A8)], 0x12A8), None);
+        assert_eq!(serialless_match(&[candidate("OTHER", 0x12A8)], 0x12A8), None);
+    }
 
     #[test]
     fn layouts_match_pyusb() {

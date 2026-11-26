@@ -12,7 +12,7 @@ use super::pair::{self, TRUST_REQUIRED};
 pub enum Purpose<'a> {
     Name,
     Verify,
-    Pair(&'a AtomicBool),
+    Pair { stop: &'a AtomicBool, repair: bool },
 }
 
 fn lockdown_dir() -> PathBuf {
@@ -84,7 +84,7 @@ pub fn check(stream: MuxStream, udid: &str, purpose: Purpose<'_>) -> Result<Opti
     let timeout = Duration::from_secs(match purpose {
         Purpose::Name => 2,
         Purpose::Verify => 10,
-        Purpose::Pair(_) => 95,
+        Purpose::Pair { .. } => 95,
     });
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -135,32 +135,36 @@ pub fn check(stream: MuxStream, udid: &str, purpose: Purpose<'_>) -> Result<Opti
                     return Ok(Some(name));
                 }
             }
+            if let Purpose::Pair { stop, repair: true } = purpose {
+                pair::authorize(client, udid, stop).await?;
+                return Ok(None);
+            }
             let pairing = pair::load(udid).or_else(|| load_apple_record(udid));
             if let Some(pairing) = pairing {
                 loop {
-                    if matches!(purpose, Purpose::Pair(stop) if stop.load(Relaxed)) {
+                    if matches!(purpose, Purpose::Pair { stop, .. } if stop.load(Relaxed)) {
                         return Err("Stopped.".into());
                     }
                     match tokio::time::timeout(Duration::from_secs(4), client.start_session(&pairing)).await {
                         Ok(Ok(_)) => break,
                         Ok(Err(IdeviceError::InvalidHostID)) => {
-                            if let Purpose::Pair(stop) = purpose {
+                            if let Purpose::Pair { stop, .. } = purpose {
                                 pair::authorize(client, udid, stop).await?;
                                 return Ok(None);
                             }
                             return Err(TRUST_REQUIRED.into());
                         }
                         Ok(Err(error)) if pair::waiting(&error) => {
-                            if !matches!(purpose, Purpose::Pair(_)) {
+                            if !matches!(purpose, Purpose::Pair { .. }) {
                                 return Err(TRUST_REQUIRED.into());
                             }
                             tokio::time::sleep(Duration::from_millis(650)).await;
                         }
-                        Ok(Err(error)) => return Err(format!("{error:?}")),
-                        Err(_) => return Err("timed out waiting for lockdown".into()),
+                        Ok(Err(error)) => return Err(format!("USB pairing verification failed: {error:?}")),
+                        Err(_) => return Err("USB pairing verification timed out.".into()),
                     }
                 }
-            } else if let Purpose::Pair(stop) = purpose {
+            } else if let Purpose::Pair { stop, .. } = purpose {
                 pair::authorize(client, udid, stop).await?;
                 return Ok(None);
             } else {
@@ -176,7 +180,7 @@ pub fn check(stream: MuxStream, udid: &str, purpose: Purpose<'_>) -> Result<Opti
         };
         let r = tokio::time::timeout(timeout, session)
             .await
-            .unwrap_or_else(|_| Err(if matches!(purpose, Purpose::Pair(_)) {
+            .unwrap_or_else(|_| Err(if matches!(purpose, Purpose::Pair { .. }) {
                 TRUST_REQUIRED.into()
             } else {
                 "timed out waiting for lockdown".into()

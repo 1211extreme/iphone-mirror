@@ -12,7 +12,8 @@ use crate::media::stream::Record;
 const GOP_CAP: usize = 240;
 const GOP_BYTES: usize = 32 * 1024 * 1024;
 const DECODE_QUEUE: usize = 8;
-const WIFI_DECODE_QUEUE: usize = 48;
+const WIFI_DECODE_QUEUE: usize = 12;
+const WIFI_MAX_FRAME_AGE: Duration = Duration::from_millis(500);
 const DISPLAY: (u32, u32) = (3840, 2160);
 
 static SHARED: Mutex<Inner> = Mutex::new(Inner::new());
@@ -29,10 +30,9 @@ struct Inner {
     error: Option<String>,
     info: Option<CodecInfo>,
     format: Option<(u32, Vec<u8>)>,
-    gop: Vec<Arc<Vec<u8>>>,
+    gop: Vec<Record>,
     gop_bytes: usize,
-    key_in_gop: bool,
-    tx: Option<SyncSender<Record>>,
+    pipe: Option<VideoPipe>,
     player: Option<crate::media::audio::Player>,
     next_audio_retry: Option<Instant>,
 }
@@ -48,8 +48,7 @@ impl Inner {
             format: None,
             gop: Vec::new(),
             gop_bytes: 0,
-            key_in_gop: false,
-            tx: None,
+            pipe: None,
             player: None,
             next_audio_retry: None,
         }
@@ -58,14 +57,13 @@ impl Inner {
     fn clear_gop(&mut self) {
         self.gop.clear();
         self.gop_bytes = 0;
-        self.key_in_gop = false;
     }
 
     fn configure(&mut self, info: CodecInfo) {
         self.clear_gop();
-        if let Some(tx) = &self.tx {
-            if tx.try_send(Record::Config(info.clone())).is_err() {
-                self.tx = None;
+        if let Some(pipe) = &self.pipe {
+            if pipe.tx.try_send(Record::Config(info.clone())).is_err() {
+                self.pipe = None;
             }
         }
         self.info = Some(info);
@@ -149,7 +147,7 @@ pub fn wifi_state(phase: &'static str) {
     if phase == "listening" {
         g.info = None;
         g.clear_gop();
-        g.tx = None;
+        g.pipe = None;
     }
 }
 
@@ -164,6 +162,7 @@ pub fn wifi_format(info: CodecInfo) {
 }
 
 pub fn push_video(au: Vec<u8>, rewrite_avc: bool) {
+    let received = Instant::now();
     let mut g = SHARED.lock().unwrap();
     let hevc = match g.info.as_ref() {
         Some(i) => matches!(i.codec, Codec::Hevc),
@@ -174,23 +173,25 @@ pub fn push_video(au: Vec<u8>, rewrite_avc: bool) {
     if !hevc && rewrite_avc {
         data = h264::rewrite_access_unit(&data).unwrap_or(data);
     }
-    let data = Arc::new(data);
     if key {
         g.clear_gop();
-        g.key_in_gop = true;
     }
-    if g.key_in_gop {
-        if g.gop.len() < GOP_CAP && data.len() <= GOP_BYTES - g.gop_bytes {
-            g.gop_bytes += data.len();
-            g.gop.push(data.clone());
-        } else {
-            g.clear_gop();
-        }
+    let size = data.len();
+    let record = Record::Frame { key, data: Arc::new(data), received };
+    let age_limit = matches!(g.control, Some(Control::Wifi(_))).then_some(WIFI_MAX_FRAME_AGE);
+    if (key || !g.gop.is_empty()) && g.gop.len() < GOP_CAP
+        && size <= GOP_BYTES - g.gop_bytes
+        && g.gop.first().is_none_or(|first| frame_is_fresh(first, received, age_limit))
+    {
+        g.gop_bytes += size;
+        g.gop.push(record.clone());
+    } else {
+        g.clear_gop();
     }
-    if let Some(tx) = &g.tx {
-        if tx.try_send(Record::Frame { key, data }).is_err() {
-            g.tx = None;
-            if rewrite_avc {
+    if let Some(pipe) = &g.pipe {
+        if !pipe.live.load(Relaxed) || pipe.tx.try_send(record).is_err() {
+            g.pipe = None;
+            if !key {
                 g.clear_gop();
             }
         }
@@ -219,6 +220,8 @@ fn friendly(text: &str) -> String {
         text.into()
     } else if low.contains("trust was declined") {
         text.into()
+    } else if low.contains("pairingprohibited") || low.contains("pairing is prohibited") {
+        text.into()
     } else if low.contains("pair") || low.contains("trust") {
         "Unlock the device and tap Trust, then try again.".into()
     } else if ["not connected", "not found", "no device"]
@@ -234,7 +237,7 @@ fn friendly(text: &str) -> String {
     }
 }
 
-pub fn start(serial: &str, pair_only: bool) {
+pub fn start(serial: &str, product_id: u16, pair_only: bool) {
     let mut g = SHARED.lock().unwrap();
     if g.running { return; }
     let retry_trust = g.error.as_deref().is_some_and(|error| {
@@ -243,6 +246,7 @@ pub fn start(serial: &str, pair_only: bool) {
     });
     let (s, control) = session::Session::new(
         serial,
+        product_id,
         Arc::new(Feed),
         DISPLAY,
         true,
@@ -325,30 +329,25 @@ impl VideoSource for CaptureSource {
                 if stop.load(Relaxed) || !g.running {
                     return None;
                 }
-                if let Some(info) = g.info.clone().filter(|_| g.key_in_gop) {
-                    let queue_capacity = if matches!(g.control, Some(Control::Wifi(_))) {
-                        WIFI_DECODE_QUEUE
-                    } else {
-                        DECODE_QUEUE
-                    };
-                    let (tx, rx) = sync_channel(queue_capacity);
-                    g.tx = Some(tx);
-                    let pending = g
-                        .gop
-                        .iter()
-                        .enumerate()
-                        .map(|(i, d)| Record::Frame {
-                            key: i == 0,
-                            data: d.clone(),
-                        })
-                        .collect();
-                    return Some((info, Box::new(CaptureRecords { pending, rx, stop })));
+                let wifi = matches!(g.control, Some(Control::Wifi(_)));
+                let age_limit = wifi.then_some(WIFI_MAX_FRAME_AGE);
+                if let Some(first) = g.gop.first() {
+                    if !frame_is_fresh(first, Instant::now(), age_limit) {
+                        g.clear_gop();
+                    }
+                }
+                if let Some(info) = g.info.clone().filter(|_| !g.gop.is_empty()) {
+                    let (tx, rx) = sync_channel(if wifi { WIFI_DECODE_QUEUE } else { DECODE_QUEUE });
+                    let live = Arc::new(AtomicBool::new(true));
+                    g.pipe = Some(VideoPipe { tx, live: live.clone() });
+                    let pending = g.gop.iter().cloned().collect();
+                    return Some((info, Box::new(CaptureRecords { pending, rx, stop, live, age_limit })));
                 }
             }
             if Instant::now() > deadline {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(30));
         }
     }
 
@@ -357,33 +356,101 @@ impl VideoSource for CaptureSource {
     }
 }
 
+struct VideoPipe {
+    tx: SyncSender<Record>,
+    live: Arc<AtomicBool>,
+}
+
+impl Drop for VideoPipe {
+    fn drop(&mut self) {
+        self.live.store(false, Relaxed);
+    }
+}
+
+fn frame_is_fresh(record: &Record, now: Instant, age_limit: Option<Duration>) -> bool {
+    match (record, age_limit) {
+        (Record::Frame { received, .. }, Some(limit)) => now.saturating_duration_since(*received) <= limit,
+        _ => true,
+    }
+}
+
 struct CaptureRecords {
     pending: VecDeque<Record>,
     rx: Receiver<Record>,
     stop: Arc<AtomicBool>,
+    live: Arc<AtomicBool>,
+    age_limit: Option<Duration>,
+}
+
+impl Drop for CaptureRecords {
+    fn drop(&mut self) {
+        self.live.store(false, Relaxed);
+    }
 }
 
 impl RecordStream for CaptureRecords {
     fn next_record(&mut self) -> Option<Record> {
-        if self.stop.load(Relaxed) {
-            return None;
+        while self.live.load(Relaxed) && !self.stop.load(Relaxed) {
+            let record = if let Some(record) = self.pending.pop_front() {
+                record
+            } else {
+                match self.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(record) => record,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                }
+            };
+            return (self.live.load(Relaxed) && !self.stop.load(Relaxed)
+                && frame_is_fresh(&record, Instant::now(), self.age_limit)).then_some(record);
         }
-        if let Some(r) = self.pending.pop_front() {
-            return Some(r);
-        }
-        loop {
-            match self.rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(r) => return Some(r),
-                Err(RecvTimeoutError::Timeout) if !self.stop.load(Relaxed) && running() => continue,
-                Err(_) => return None,
-            }
-        }
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_access_unit, friendly};
+    use super::*;
+
+    #[test]
+    fn airplay_discards_stale_frames_instead_of_replaying_them() {
+        let now = Instant::now();
+        let stale = Record::Frame {
+            key: true,
+            data: Arc::new(vec![1]),
+            received: now - WIFI_MAX_FRAME_AGE - Duration::from_millis(1),
+        };
+        assert!(!frame_is_fresh(&stale, now, Some(WIFI_MAX_FRAME_AGE)));
+        assert!(frame_is_fresh(&stale, now, None));
+        let (tx, rx) = sync_channel(1);
+        let live = Arc::new(AtomicBool::new(true));
+        let pipe = VideoPipe { tx, live: live.clone() };
+        let mut stream = CaptureRecords {
+            pending: VecDeque::from([stale]),
+            rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            live,
+            age_limit: Some(WIFI_MAX_FRAME_AGE),
+        };
+        assert!(stream.next_record().is_none());
+        drop(pipe);
+    }
+
+    #[test]
+    fn an_overloaded_pipe_stops_even_when_old_frames_remain_queued() {
+        let (tx, rx) = sync_channel(1);
+        let live = Arc::new(AtomicBool::new(true));
+        let pipe = VideoPipe { tx, live: live.clone() };
+        pipe.tx.try_send(Record::Frame { key: true, data: Arc::new(vec![1]), received: Instant::now() }).unwrap();
+        drop(pipe);
+        let mut stream = CaptureRecords {
+            pending: VecDeque::new(),
+            rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            live,
+            age_limit: Some(WIFI_MAX_FRAME_AGE),
+        };
+        assert!(stream.next_record().is_none());
+    }
 
     #[test]
     fn removes_sei_in_place_without_losing_the_keyframe() {
