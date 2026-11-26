@@ -1,0 +1,354 @@
+import { Slider, ProgressIndicator } from "std-widgets.slint";
+import { ActionButton, CenteredIcon, SquareCheckBox, SquareLineEdit, Theme } from "theme.slint";
+
+export component Controls inherits Window {
+    title: "iPhone Mirror";
+    icon: @image-url("../assets/iphone-mirror.png");
+    no-frame: true;
+    background: Theme.surface;
+    min-width: 372px;
+    max-width: 372px;
+    min-height: 306px;
+    max-height: 306px;
+    default-font-family: "Segoe UI";
+
+    in property <string> status;
+    in property <bool> status-ready;
+    in property <string> device-name: "iPhone";
+    in property <bool> device-present;
+    in property <string> note;
+    in property <string> airplay-name;
+    in-out property <string> airplay-draft;
+    in-out property <int> airplay-name-error;
+    callback save-airplay-name(string);
+    in property <bool> live;
+    in property <bool> active;
+    in property <bool> pairing;
+    in property <bool> waiting-unlock;
+    in property <bool> ready;
+    in property <bool> stopping;
+    in property <bool> driver-available;
+    in property <bool> driver-installed;
+    in property <bool> driver-busy;
+    in property <int> driver-progress: -1;
+    in-out property <bool> audio-enabled <=> play-audio.checked;
+    in-out property <float> volume-level <=> volume.value;
+    in-out property <bool> wifi;
+    in-out property <bool> vietnamese;
+    private property <bool> menu-open;
+    private property <bool> can-change-driver: !root.driver-busy && !root.active && !root.stopping;
+    private property <bool> show-remove-driver: !root.wifi && root.driver-installed;
+    changed show-remove-driver => {
+        if !root.show-remove-driver { root.menu-open = false; }
+    }
+    private property <bool> unsaved-airplay-name: root.wifi && root.airplay-draft != root.airplay-name;
+    callback connect();
+    callback disconnect();
+    callback change-driver(bool);
+    callback mode-changed(bool);
+    callback audio-changed(float, bool);
+    callback drag-window();
+    callback minimize-window();
+    callback close-window();
+    callback refresh();
+
+    pure function tr(english: string, vietnamese: string) -> string {
+        return root.vietnamese ? vietnamese : english;
+    }
+
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.line;
+        VerticalLayout {
+            Rectangle {
+                height: 40px;
+                background: Theme.header;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 5px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    spacing: 4px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            CenteredIcon {
+                                glyph: @image-url("../assets/iphone-mirror.svg");
+                                size: 22px;
+                            }
+                            Text {
+                                text: "iPhone Mirror";
+                                color: Theme.text;
+                                font-size: 16px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    root.drag-window();
+                                }
+                            }
+                        }
+                    }
+                    ActionButton {
+                        width: 32px;
+                        quiet: true;
+                        label: root.vietnamese ? "VI" : "EN";
+                        spoken-label: root.tr("Switch to Vietnamese", "Chuyển sang tiếng Anh");
+                        clicked => {
+                            root.vietnamese = !root.vietnamese;
+                            root.refresh();
+                        }
+                    }
+                    ActionButton {
+                        width: 32px;
+                        show-glyph: true;
+                        glyph: @image-url("icons/minimize.svg");
+                        quiet: true;
+                        spoken-label: root.tr("Minimize", "Thu nhỏ");
+                        clicked => { root.minimize-window(); }
+                    }
+                    ActionButton {
+                        width: 32px;
+                        show-glyph: true;
+                        glyph: @image-url("icons/close.svg");
+                        quiet: true;
+                        danger: true;
+                        spoken-label: root.tr("Close", "Đóng");
+                        clicked => { root.close-window(); }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 8px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.header;
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            ActionButton {
+                                horizontal-stretch: 1;
+                                label: "USB";
+                                spoken-label: root.tr("USB mode", "Chế độ USB");
+                                show-glyph: true;
+                                glyph: @image-url("icons/usb.svg");
+                                accent: !root.wifi;
+                                quiet: true;
+                                enabled: !root.active && !root.stopping && !root.driver-busy;
+                                clicked => { if root.wifi { root.wifi = false; root.mode-changed(false); } }
+                            }
+                            ActionButton {
+                                horizontal-stretch: 1;
+                                label: "WIFI";
+                                spoken-label: root.tr("Wi-Fi mode", "Chế độ Wi-Fi");
+                                show-glyph: true;
+                                glyph: @image-url("icons/wifi.svg");
+                                accent: root.wifi;
+                                quiet: true;
+                                enabled: !root.active && !root.stopping && !root.driver-busy;
+                                clicked => { if !root.wifi { root.wifi = true; root.mode-changed(true); } }
+                            }
+                        }
+                    }
+                    if root.show-remove-driver: ActionButton {
+                        width: 32px;
+                        show-glyph: true;
+                        glyph-size: 18px;
+                        glyph: @image-url("icons/dots.svg");
+                        spoken-label: root.tr("Menu", "Tùy chọn");
+                        clicked => { root.menu-open = !root.menu-open; }
+                    }
+                }
+                Rectangle {
+                    height: 126px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.panel;
+                    HorizontalLayout {
+                        padding: 8px;
+                        spacing: 9px;
+                        CenteredIcon {
+                            glyph: root.wifi ? @image-url("icons/screen-mirroring.svg")
+                                : root.device-present ? @image-url("icons/phone.svg")
+                                : @image-url("icons/device-unknown.svg");
+                            size: 24px;
+                        }
+                        VerticalLayout {
+                            spacing: 5px;
+                            alignment: center;
+                            if !root.wifi: HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.device-present ? root.device-name
+                                        : root.tr("No device found", "Không tìm thấy thiết bị");
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                if root.device-present && root.driver-available && !root.driver-installed: ActionButton {
+                                    width: 100px;
+                                    label: root.tr("Get driver", "Tải driver");
+                                    enabled: root.driver-available && root.can-change-driver;
+                                    clicked => { root.change-driver(false); }
+                                }
+                            }
+                            if root.wifi: Text {
+                                text: "AirPlay";
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            if root.wifi: HorizontalLayout {
+                                height: 32px;
+                                spacing: 8px;
+                                SquareLineEdit {
+                                    text <=> root.airplay-draft;
+                                    enabled: !root.active && !root.stopping;
+                                    label: root.tr("AirPlay name", "Tên AirPlay");
+                                    edited => { root.airplay-name-error = 0; }
+                                    accepted(value) => {
+                                        if !root.active && !root.stopping && value != root.airplay-name {
+                                            root.save-airplay-name(value);
+                                        }
+                                    }
+                                }
+                                ActionButton {
+                                    width: 52px;
+                                    label: root.tr("Save", "Lưu");
+                                    enabled: !root.active && !root.stopping && root.airplay-draft != root.airplay-name;
+                                    clicked => { root.save-airplay-name(root.airplay-draft); }
+                                }
+                            }
+                            if root.status != "" && (!root.wifi || root.active || (!root.unsaved-airplay-name && root.airplay-name-error == 0)): HorizontalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 7px;
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 3.5px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: root.status-ready && !root.driver-busy && !root.stopping
+                                            ? Theme.ready : Theme.muted;
+                                    }
+                                }
+                                Text {
+                                    text: root.status;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    overflow: elide;
+                                }
+                                if !root.wifi && root.driver-progress >= 0: Text {
+                                    text: root.driver-progress + "%";
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                }
+                            }
+                            if (root.wifi && !root.active && (root.status == "" || root.unsaved-airplay-name || root.airplay-name-error != 0))
+                                || (!root.wifi && root.note != ""): Text {
+                                text: !root.wifi ? root.note
+                                    : root.airplay-name-error == 1 ? root.tr("Enter a shorter, non-empty AirPlay name.", "Hãy nhập tên AirPlay ngắn hơn và không để trống.")
+                                    : root.airplay-name-error == 2 ? root.tr("Could not save. Try again.", "Chưa lưu được tên. Hãy thử lại.")
+                                    : root.unsaved-airplay-name ? root.tr("Save the new AirPlay name before connecting.", "Bấm Lưu để dùng tên AirPlay mới.")
+                                    : root.tr("Connect Windows and your iPhone to the same Wi-Fi, then click Connect.",
+                                        "Kết nối máy tính Windows và iPhone vào cùng một mạng Wi-Fi, rồi bấm Kết nối để bắt đầu.");
+                                font-italic: true;
+                                font-size: 12px;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+                            if !root.wifi && root.driver-progress >= 0: ProgressIndicator {
+                                height: 7px;
+                                progress: root.driver-progress / 100.0;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 25px;
+                    spacing: 8px;
+                    play-audio := SquareCheckBox {
+                        text: root.tr("Audio", "Âm thanh");
+                        checked: true;
+                        toggled => { root.audio-changed(volume.value, self.checked); }
+                    }
+                    volume := Slider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        value: 100;
+                        enabled: play-audio.checked;
+                        changed(value) => { root.audio-changed(value, play-audio.checked); }
+                    }
+                    Text {
+                        text: round(volume.value) + "%";
+                        font-size: 13px;
+                        color: Theme.text;
+                        min-width: 36px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    height: 30px;
+                    ActionButton {
+                        width: 104px;
+                        height: parent.height;
+                        x: (parent.width - self.width) / 2;
+                        label: root.pairing ? root.tr("Cancel", "Hủy")
+                            : root.active && !root.waiting-unlock ? root.tr("Disconnect", "Ngắt kết nối") : root.tr("Connect", "Kết nối");
+                        accent: true;
+                        enabled: !root.stopping && !root.driver-busy && (root.active || (root.ready && !root.unsaved-airplay-name));
+                        clicked => {
+                            if root.active && !root.waiting-unlock { root.disconnect(); }
+                            else { root.connect(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.menu-open && root.show-remove-driver: TouchArea {
+        width: root.width;
+        height: root.height;
+        clicked => { root.menu-open = false; }
+    }
+    if root.menu-open && root.show-remove-driver: Rectangle {
+        x: root.width - 124px;
+        y: 86px;
+        width: 112px;
+        height: 34px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.header;
+        VerticalLayout {
+            padding: 2px;
+            ActionButton {
+                height: 30px;
+                label: root.tr("Remove driver", "Xóa driver");
+                enabled: root.driver-available && root.can-change-driver;
+                quiet: true;
+                clicked => { root.menu-open = false; root.change-driver(true); }
+            }
+        }
+    }
+}

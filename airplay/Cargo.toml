@@ -1,0 +1,23 @@
+[package]
+name = "mirror-airplay"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+aes = "0.8"
+ctr = "0.9"
+ed25519-dalek = "2"
+if-addrs = "0.15"
+log = "0.4"
+mdns-sd = "0.21.7"
+plist = "1.8"
+rand = "0.8"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "sync"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+windows = { version = "0.62", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+
+[build-dependencies]
+cc = "1"

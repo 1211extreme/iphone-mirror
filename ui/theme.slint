@@ -1,0 +1,193 @@
+export global Theme {
+    out property <color> surface: #20242c;
+    out property <color> header: #1a1e25;
+    out property <color> panel: #252a33;
+    out property <color> hover: #303847;
+    out property <color> line: #485362;
+    out property <color> text: #f1f5fb;
+    out property <color> muted: #aeb9c9;
+    out property <color> accent: #599ff3;
+    out property <color> accent-hover: #79b7fc;
+    out property <color> on-accent: #111d2f;
+    out property <color> ready: #8de7bc;
+    out property <color> close-hover: #d43543;
+}
+
+export component CenteredIcon inherits Rectangle {
+    in property <image> glyph;
+    in property <length> size: 19px;
+    width: root.size;
+    min-height: root.size;
+    Image {
+        source: root.glyph;
+        width: root.size;
+        height: root.size;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+export component SquareLineEdit inherits Rectangle {
+    in property <string> label;
+    in-out property <string> text <=> input.text;
+    in property <bool> enabled: true;
+    callback accepted(string);
+    callback edited();
+    horizontal-stretch: 1;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.line;
+    background: Theme.header;
+    clip: true;
+    forward-focus: input;
+
+    viewport := Rectangle {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        clip: true;
+
+        input := TextInput {
+            private property <length> scroll: 0px;
+            x: min(0px, max(parent.width - self.width, self.scroll));
+            width: max(parent.width, self.preferred-width + self.text-cursor-width);
+            height: parent.height;
+            single-line: true;
+            vertical-alignment: center;
+            font-size: 13px;
+            color: root.enabled ? Theme.text : Theme.muted;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on-accent;
+            enabled: root.enabled;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            accessible-value <=> self.text;
+            accessible-enabled: root.enabled;
+            accessible-action-set-value(value) => { if root.enabled { self.text = value; root.edited(); } }
+            cursor-position-changed(cursor) => {
+                if cursor.x + self.scroll < 0px {
+                    self.scroll = -cursor.x;
+                } else if cursor.x + self.scroll > viewport.width - self.text-cursor-width {
+                    self.scroll = viewport.width - self.text-cursor-width - cursor.x;
+                }
+            }
+            accepted => { root.accepted(self.text); }
+            edited => { root.edited(); }
+        }
+    }
+}
+
+export component SquareCheckBox inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled();
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked <=> root.checked;
+    accessible-action-default => { root.toggle(); }
+    forward-focus: keys;
+
+    function toggle() {
+        root.checked = !root.checked;
+        root.toggled();
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-width: 1px;
+            border-color: keys.has-focus || root.checked ? Theme.accent : Theme.line;
+            background: root.checked ? (pointer.has-hover ? Theme.accent-hover : Theme.accent)
+                : pointer.has-hover ? Theme.hover : Theme.header;
+            Text {
+                visible: root.checked;
+                text: "✓";
+                font-size: 14px;
+                font-weight: 700;
+                color: Theme.on-accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 13px;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    pointer := TouchArea { clicked => { keys.focus(); root.toggle(); } }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.toggle();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> spoken-label: root.label;
+    in property <image> glyph;
+    in property <bool> show-glyph;
+    in property <length> glyph-size: 16px;
+    in property <bool> accent;
+    in property <bool> quiet;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    min-width: 28px;
+    min-height: 28px;
+    border-width: root.accent ? 0px : root.quiet && !keys.has-focus ? 0px : 1px;
+    border-color: keys.has-focus ? Theme.accent : Theme.line;
+    background: !root.enabled ? Theme.panel
+        : root.accent ? (pointer.has-hover ? Theme.accent-hover : Theme.accent)
+        : pointer.has-hover ? (root.danger ? Theme.close-hover : Theme.hover) : transparent;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.spoken-label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        padding-left: 7px;
+        padding-right: 7px;
+        if root.show-glyph: CenteredIcon {
+            glyph: root.glyph;
+            size: root.glyph-size;
+            opacity: root.enabled ? 1 : 0.5;
+        }
+        if root.label != "": Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: !root.enabled ? Theme.muted
+                : root.accent ? Theme.on-accent : Theme.text;
+        }
+    }
+    pointer := TouchArea {
+        enabled: root.enabled;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+    keys := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
